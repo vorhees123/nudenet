@@ -1,20 +1,124 @@
 <!DOCTYPE html>
 <html lang="en">
-  <head>
-    <title>NudeNet Browser Tests</title>
-    <meta http-equiv="content-type" content="text/html; charset=utf-8">
-    <meta name="viewport" content="width=device-width, shrink-to-fit=yes">
-    <meta name="keywords" content="Human">
-    <meta name="application-name" content="NudeNet">
-  </head>
-  <body style="font-family: 'Segoe UI'; font-size: 20px; font-variant: small-caps; margin: 0; background: black; color: white; width: 100vw; overflow: hidden; display: grid">
-    <div style="position: fixed; z-index: 10; padding: 8px; margin: 8px; background: rgba(10, 0, 20, 0.2)">
-      <label><input type="checkbox" id="markregions" name="markregions" value="markregions" checked>mark regions</label>
-      <label><input type="checkbox" id="blurnude" name="blurnude" value="blurnude" checked>blur nude</label>
-      <label><input type="checkbox" id="blursexy" name="blursexy" value="blursexy">blur sexy</label>
-    </div>
-    <video id="video" style="height: 50vh" controls loop></video>
-    <canvas id="canvas" style="height: 50vh" width="0" height="0"></canvas>
-    <script src="../dist/index.js"></script>
-  </body>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NudeNet Image Censor</title>
+  <script src="https://jsdelivr.net"></script>
+  <style>
+    body { font-family: -apple-system, sans-serif; background: #111; color: #fff; text-align: center; padding: 16px; margin: 0; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; align-items: center; margin-bottom: 14px; }
+    label, button, select { font-size: 15px; padding: 8px 12px; border-radius: 8px; border: none; }
+    #status { font-size: 14px; color: #9ca3af; margin-bottom: 12px; }
+    canvas { max-width: 100%; height: auto; border-radius: 8px; background: #222; }
+  </style>
+</head>
+<body>
+  <div class="controls">
+    <input type="file" id="upload" accept="image/*">
+    <label><input type="checkbox" id="blurSexy" checked> Blur Sexy</label>
+    <select id="mode">
+      <option value="blur">Blur</option>
+      <option value="pixel">Pixelate</option>
+      <option value="black">Black Bar</option>
+    </select>
+  </div>
+  <div id="status">Loading AI model...</div>
+  <canvas id="canvas"></canvas>
+
+  <script>
+    const statusEl = document.getElementById('status');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const upload = document.getElementById('upload');
+    const blurSexy = document.getElementById('blurSexy');
+    const modeEl = document.getElementById('mode');
+    let model, currentImg;
+
+    const labels = [
+      'exposed anus', 'exposed armpits', 'belly', 'exposed belly', 'buttocks',
+      'exposed buttocks', 'female face', 'male face', 'feet', 'exposed feet',
+      'breast', 'exposed breast', 'vagina', 'exposed vagina', 'male breast',
+      'exposed male breast'
+    ];
+    const nudeSet = new Set(['exposed anus', 'exposed buttocks', 'exposed breast', 'exposed vagina']);
+    const sexySet = new Set(['belly', 'exposed belly', 'buttocks', 'breast', 'vagina', 'exposed male breast']);
+
+    async function init() {
+      try {
+        model = await tf.loadGraphModel('../models/default-f16/model.json');
+        statusEl.textContent = 'Model ready. Pick an image above.';
+      } catch (e) {
+        statusEl.textContent = 'Model load error: ' + e.message;
+      }
+    }
+
+    async function processImage() {
+      if (!model || !currentImg) return;
+      statusEl.textContent = 'Scanning image...';
+      canvas.width = currentImg.width;
+      canvas.height = currentImg.height;
+      ctx.drawImage(currentImg, 0, 0);
+
+      const tensor = tf.tidy(() => {
+        return tf.browser.fromPixels(currentImg).toFloat().expandDims(0);
+      });
+      const res = await model.executeAsync(tensor);
+      const [boxes, scores, classes] = await Promise.all([
+        res[0].array(), res[1].array(), res[2].array()
+      ]);
+      tf.dispose([tensor, ...res]);
+
+      let count = 0;
+      for (let i = 0; i < scores[0].length; i++) {
+        if (scores[0][i] < 0.35) continue;
+        const label = labels[classes[0][i]] || '';
+        const shouldCensor = nudeSet.has(label) || (blurSexy.checked && sexySet.has(label));
+        if (!shouldCensor) continue;
+
+        count++;
+        const [y1, x1, y2, x2] = boxes[0][i];
+        const rx = x1 * canvas.width;
+        const ry = y1 * canvas.height;
+        const rw = (x2 - x1) * canvas.width;
+        const rh = (y2 - y1) * canvas.height;
+
+        if (modeEl.value === 'black') {
+          ctx.fillStyle = '#000';
+          ctx.fillRect(rx, ry, rw, rh);
+        } else if (modeEl.value === 'pixel') {
+          const size = Math.max(12, Math.floor(Math.min(rw, rh) / 6));
+          const temp = document.createElement('canvas');
+          temp.width = Math.max(1, Math.floor(rw / size));
+          temp.height = Math.max(1, Math.floor(rh / size));
+          temp.getContext('2d').drawImage(canvas, rx, ry, rw, rh, 0, 0, temp.width, temp.height);
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(temp, 0, 0, temp.width, temp.height, rx, ry, rw, rh);
+          ctx.imageSmoothingEnabled = true;
+        } else {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(rx, ry, rw, rh);
+          ctx.clip();
+          ctx.filter = 'blur(24px)';
+          ctx.drawImage(currentImg, 0, 0);
+          ctx.restore();
+        }
+      }
+      statusEl.textContent = `Done (${count} region${count === 1 ? '' : 's'} censored). Long-press image to save.`;
+    }
+
+    upload.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const img = new Image();
+      img.onload = () => { currentImg = img; processImage(); };
+      img.src = URL.createObjectURL(file);
+    });
+    blurSexy.addEventListener('change', processImage);
+    modeEl.addEventListener('change', processImage);
+
+    init();
+  </script>
+</body>
 </html>
